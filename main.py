@@ -48,7 +48,7 @@ except ImportError:
     winreg = None
 
 APP_NAME = "SecureDNS"
-APP_VERSION = "1.3.6.2"
+APP_VERSION = "1.3.6.3"
 DEFAULT_DOH_PLACEHOLDER = "https://example.com/dns-query"
 IS_WINDOWS = sys.platform.startswith("win")
 SPAWN_KW = {"creationflags": 0x08000000} if IS_WINDOWS else {}
@@ -100,6 +100,7 @@ else:
 BACKUP_FILE = os.path.join(BACKUP_DIR, "backup.json")
 CONFIG_FILE = os.path.join(BACKUP_DIR, "config.json")
 LOG_FILE = os.path.join(BACKUP_DIR, "securedns.log")
+UPDATE_STATUS_FILE = os.path.join(BACKUP_DIR, "update_status.txt")
 LOG_MAX_BYTES = 512 * 1024
 _LOG_LOCK = threading.Lock()
 _QTYPE_NAMES = {
@@ -950,12 +951,19 @@ UPDATE_SRC_URL = "https://raw.githubusercontent.com/MAECTRO/SecureDNS/main/main.
 UPDATE_RELEASE_API_URL = "https://api.github.com/repos/MAECTRO/SecureDNS/releases/latest"
 
 
+def _bust_cache_url(url: str) -> str:
+    if "raw.githubusercontent.com" in str(url or ""):
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}t={int(time.time())}"
+    return url
+
+
 def _fetch(url: str, timeout: float = 8.0, extra_headers: dict | None = None) -> bytes:
     import urllib.request
     headers = {"User-Agent": f"SecureDNS/{APP_VERSION}"}
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(url, headers=headers)
+    req = urllib.request.Request(_bust_cache_url(url), headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -1044,6 +1052,39 @@ def _ps_single_quote(value: str) -> str:
     return str(value).replace("'", "''")
 
 
+def consume_update_status_error() -> str | None:
+    """Читает и очищает ошибку прошлой фоновой подмены .exe, если она была записана."""
+    try:
+        if not os.path.exists(UPDATE_STATUS_FILE):
+            return None
+        with open(UPDATE_STATUS_FILE, "r", encoding="utf-8-sig", errors="replace") as f:
+            txt = f.read().strip()
+        try:
+            os.remove(UPDATE_STATUS_FILE)
+        except OSError:
+            pass
+        if txt.startswith("ERR|"):
+            return txt[4:].strip() or "неизвестная ошибка замены файла"
+    except OSError:
+        pass
+    return None
+
+
+def _cleanup_stale_update_files(log=None):
+    """Удаляет временный .old после удачного обновления .exe на Windows."""
+    if not (is_frozen() and IS_WINDOWS):
+        return
+    exe = os.path.abspath(sys.executable)
+    old_exe = exe + ".old"
+    if os.path.exists(old_exe):
+        try:
+            os.chmod(old_exe, 0o666)
+            os.remove(old_exe)
+        except OSError as e:
+            if log:
+                log(f"ℹ Не удалось удалить временный файл {os.path.basename(old_exe)}: {e}")
+
+
 def do_update(log, download_url=None, expected_size=None, on_before_restart=None):
     """Скачивает и применяет обновление.
     Возвращает 'restart' (перезапустится сам), 'manual' (нужен ручной перезапуск),
@@ -1064,6 +1105,13 @@ def do_update(log, download_url=None, expected_size=None, on_before_restart=None
             if expected_size is not None and len(data) != int(expected_size):
                 log(f"  ✘ Размер файла не совпал ({len(data)} != {expected_size}). Обновление отменено.")
                 return None
+            for stale in (new_exe, exe + ".old"):
+                if os.path.exists(stale):
+                    try:
+                        os.chmod(stale, 0o666)
+                        os.remove(stale)
+                    except OSError:
+                        pass
             try:
                 with open(new_exe, "wb") as f:
                     f.write(data)
@@ -1078,31 +1126,81 @@ def do_update(log, download_url=None, expected_size=None, on_before_restart=None
             if on_before_restart is not None:
                 on_before_restart()
 
+            try:
+                if os.path.exists(UPDATE_STATUS_FILE):
+                    os.remove(UPDATE_STATUS_FILE)
+            except OSError:
+                pass
+
             ps1_path = os.path.join(tempfile.gettempdir(), f"securedns_update_{os.getpid()}.ps1")
             ps1_script = (
                 "$ErrorActionPreference = 'SilentlyContinue'\n"
                 f"$TargetPid = {os.getpid()}\n"
                 f"$NewExe = '{_ps_single_quote(new_exe)}'\n"
                 f"$Exe = '{_ps_single_quote(exe)}'\n"
+                f"$OldExe = '{_ps_single_quote(exe + '.old')}'\n"
                 f"$WorkDir = '{_ps_single_quote(os.path.dirname(exe))}'\n"
+                f"$StatusFile = '{_ps_single_quote(UPDATE_STATUS_FILE)}'\n"
+                f"$LogFile = '{_ps_single_quote(LOG_FILE)}'\n"
                 "try {\n"
                 "    for ($i = 0; $i -lt 100; $i++) {\n"
                 "        if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\n"
-                "        Start-Sleep -Milliseconds 300\n"
+                "        Start-Sleep -Milliseconds 200\n"
+                "    }\n"
+                "    $ProcName = [System.IO.Path]::GetFileNameWithoutExtension($Exe)\n"
+                "    for ($i = 0; $i -lt 75; $i++) {\n"
+                "        $busy = @(Get-Process -Name $ProcName -ErrorAction SilentlyContinue | Where-Object {\n"
+                "            $p = $null\n"
+                "            try { $p = $_.Path } catch { $p = $null }\n"
+                "            $p -and ($p -ieq $Exe)\n"
+                "        })\n"
+                "        if ($busy.Count -eq 0) { break }\n"
+                "        Start-Sleep -Milliseconds 200\n"
                 "    }\n"
                 "    $moved = $false\n"
-                "    for ($j = 0; $j -lt 15; $j++) {\n"
+                "    $lastErr = ''\n"
+                "    for ($j = 0; $j -lt 60; $j++) {\n"
                 "        try {\n"
+                "            if (Test-Path -LiteralPath $OldExe) {\n"
+                "                Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue\n"
+                "            }\n"
+                "            if (Test-Path -LiteralPath $NewExe) {\n"
+                "                [System.IO.File]::SetAttributes($NewExe, [System.IO.FileAttributes]::Normal)\n"
+                "            }\n"
+                "            if (Test-Path -LiteralPath $Exe) {\n"
+                "                [System.IO.File]::SetAttributes($Exe, [System.IO.FileAttributes]::Normal)\n"
+                "                try {\n"
+                "                    Move-Item -LiteralPath $Exe -Destination $OldExe -Force -ErrorAction Stop\n"
+                "                } catch {}\n"
+                "            }\n"
                 "            Move-Item -LiteralPath $NewExe -Destination $Exe -Force -ErrorAction Stop\n"
-                "            $moved = $true\n"
-                "            break\n"
+                "            if ((Test-Path -LiteralPath $Exe) -and -not (Test-Path -LiteralPath $NewExe) -and ((Get-Item -LiteralPath $Exe).Length -ge 1000000)) {\n"
+                "                $moved = $true\n"
+                "                break\n"
+                "            }\n"
                 "        } catch {\n"
+                "            $lastErr = $_.Exception.Message\n"
+                "            if ((Test-Path -LiteralPath $OldExe) -and -not (Test-Path -LiteralPath $Exe)) {\n"
+                "                Move-Item -LiteralPath $OldExe -Destination $Exe -Force -ErrorAction SilentlyContinue\n"
+                "            }\n"
                 "            Start-Sleep -Milliseconds 500\n"
                 "        }\n"
                 "    }\n"
+                "    if (Test-Path -LiteralPath $OldExe) {\n"
+                "        Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue\n"
+                "    }\n"
                 "    if ($moved) {\n"
+                "        if (Test-Path -LiteralPath $StatusFile) {\n"
+                "            Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue\n"
+                "        }\n"
                 "        Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -like '_MEIPASS*' } | Remove-Item -Force -ErrorAction SilentlyContinue\n"
                 "        Start-Process -FilePath $Exe -WorkingDirectory $WorkDir\n"
+                "    } else {\n"
+                "        $errMsg = if ($lastErr) { $lastErr } else { 'файл занят другим процессом или антивирусом' }\n"
+                "        $sDir = [System.IO.Path]::GetDirectoryName($StatusFile)\n"
+                "        if ($sDir -and -not (Test-Path -LiteralPath $sDir)) { New-Item -ItemType Directory -Path $sDir -Force | Out-Null }\n"
+                "        [System.IO.File]::WriteAllText($StatusFile, 'ERR|' + $errMsg, [System.Text.UTF8Encoding]::new($false))\n"
+                "        Add-Content -LiteralPath $LogFile -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [ERROR] Update swap failed: ' + $errMsg) -Encoding UTF8 -ErrorAction SilentlyContinue\n"
                 "    }\n"
                 "} finally {\n"
                 "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
@@ -1245,6 +1343,11 @@ def startup_rollback(log, should_abort=None):
     значит программу закрыли/убили с активной защитой. Возвращаем настройки."""
     if should_abort and should_abort():
         return
+    _cleanup_stale_update_files(log)
+    upd_err = consume_update_status_error()
+    if upd_err:
+        log(f"⚠ Прошлая попытка автообновления не сохранилась: {upd_err}. "
+            f"Проверьте права на папку или исключения антивируса.")
     if IS_WINDOWS and has_quic_firewall_rule():
         if not (should_abort and should_abort()) and is_admin():
             ok_fw, msg_fw = set_quic_firewall_block(False)
@@ -4502,6 +4605,14 @@ class App(tk.Tk):
                     self.proxy.stop()
                     self.proxy = None
                     self.q.put(("proxy", None))
+                prev_prot = list(self.protected_adapters)
+                self.protected_adapters = []
+                primary_k = adapter_key(self.active_adapter) if self.active_adapter else None
+                if IS_WINDOWS and has_quic_firewall_rule():
+                    set_quic_firewall_block(False)
+                if IS_WINDOWS and consume_browser_doh_auto_marker():
+                    set_browser_doh_policy(False)
+                _restore_extra_adapters(prev_prot, skip_key=primary_k)
                 if self.active_adapter:
                     key = adapter_key(self.active_adapter)
                     if get_dns_servers(key) == [LOCAL_DNS] or get_dns_servers_v6(key) == [LOCAL_DNS_V6]:
