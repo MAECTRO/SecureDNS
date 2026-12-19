@@ -48,7 +48,7 @@ except ImportError:
     winreg = None
 
 APP_NAME = "SecureDNS"
-APP_VERSION = "1.3.6.3"
+APP_VERSION = "1.3.6.4"
 DEFAULT_DOH_PLACEHOLDER = "https://example.com/dns-query"
 IS_WINDOWS = sys.platform.startswith("win")
 SPAWN_KW = {"creationflags": 0x08000000} if IS_WINDOWS else {}
@@ -949,6 +949,8 @@ UPDATE_VERSION_URL = "https://raw.githubusercontent.com/MAECTRO/SecureDNS/main/v
 UPDATE_EXE_URL = "https://github.com/MAECTRO/SecureDNS/releases/latest/download/SecureDNS.exe"
 UPDATE_SRC_URL = "https://raw.githubusercontent.com/MAECTRO/SecureDNS/main/main.py"
 UPDATE_RELEASE_API_URL = "https://api.github.com/repos/MAECTRO/SecureDNS/releases/latest"
+UPDATE_RELEASE_LATEST_URL = "https://github.com/MAECTRO/SecureDNS/releases/latest"
+UPDATE_RELEASE_ASSET_FMT = "https://github.com/MAECTRO/SecureDNS/releases/download/{tag}/SecureDNS.exe"
 
 
 def _bust_cache_url(url: str) -> str:
@@ -989,6 +991,63 @@ def _fetch_latest_release():
     return json.loads(raw.decode("utf-8", "replace"))
 
 
+def _fetch_latest_release_web(check_asset: bool = False) -> dict | None:
+    """Получает тег последнего релиза через 302-редирект GitHub без лимита API (60 req/hr)."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    headers = {
+        "User-Agent": f"SecureDNS/{APP_VERSION}",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    opener = urllib.request.build_opener(_NoRedirect)
+    loc = ""
+    try:
+        req = urllib.request.Request(UPDATE_RELEASE_LATEST_URL, headers=headers)
+        with opener.open(req, timeout=8.0) as r:
+            loc = r.geturl() or ""
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            loc = e.headers.get("Location") or ""
+        else:
+            raise
+    m = re.search(r"/releases/tag/([^/?#]+)", loc)
+    if not m:
+        return None
+    tag = urllib.parse.unquote(m.group(1)).strip()
+    if not tag:
+        return None
+    if not check_asset:
+        return {"tag_name": tag, "assets": []}
+    asset_url = UPDATE_RELEASE_ASSET_FMT.format(tag=urllib.parse.quote(tag, safe=""))
+    expected_size = None
+    try:
+        head_req = urllib.request.Request(asset_url, headers=headers, method="HEAD")
+        with urllib.request.urlopen(head_req, timeout=8.0) as r:
+            cl = (r.headers.get("Content-Length") or "").strip()
+            if cl.isdigit():
+                expected_size = int(cl)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {"tag_name": tag, "assets": []}
+        if e.code not in (403, 405):
+            raise
+    return {
+        "tag_name": tag,
+        "assets": [{
+            "name": "SecureDNS.exe",
+            "browser_download_url": asset_url,
+            "size": expected_size,
+        }],
+    }
+
+
 def check_for_update_info():
     """Возвращает dict {'version', 'url', 'size'} если есть более новая версия на GitHub, иначе None."""
     if is_frozen() and not IS_WINDOWS:
@@ -1000,8 +1059,15 @@ def check_for_update_info():
     no_cache = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
 
     if is_frozen() and IS_WINDOWS:
-        try:
-            rel = _fetch_latest_release()
+        rel = None
+        for loader in (lambda: _fetch_latest_release_web(check_asset=True), _fetch_latest_release):
+            try:
+                rel = loader()
+                if rel:
+                    break
+            except Exception:  # noqa: BLE001 — пробуем следующий источник
+                pass
+        if rel:
             tag = str(rel.get("tag_name") or "").strip()
             assets = rel.get("assets") or []
             exe_asset = next(
@@ -1016,7 +1082,7 @@ def check_for_update_info():
             elif tag:
                 # Релиз ещё без прикреплённого exe — не предлагаем обновление
                 return None
-        except Exception:  # noqa: BLE001 — API недоступен: fallback на version.txt
+        else:
             try:
                 remote_ver = _fetch(UPDATE_VERSION_URL, extra_headers=no_cache).decode("utf-8", "replace").strip()
                 download_url = UPDATE_EXE_URL
@@ -1026,10 +1092,15 @@ def check_for_update_info():
         try:
             remote_ver = _fetch(UPDATE_VERSION_URL, extra_headers=no_cache).decode("utf-8", "replace").strip()
         except Exception:  # noqa: BLE001
-            try:
-                rel = _fetch_latest_release()
-                remote_ver = str(rel.get("tag_name") or "").strip().lstrip("vV")
-            except Exception:  # noqa: BLE001
+            for loader in (lambda: _fetch_latest_release_web(check_asset=False), _fetch_latest_release):
+                try:
+                    rel = loader()
+                    if rel and rel.get("tag_name"):
+                        remote_ver = str(rel["tag_name"]).strip().lstrip("vV")
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+            if not remote_ver:
                 return None
         download_url = UPDATE_SRC_URL
 
@@ -1415,8 +1486,8 @@ def save_backup(if_index: int, servers, servers_v6=None):
     if servers_v6 is not None:
         v6_clean = [str(s).strip() for s in servers_v6 if not _is_win_default_v6_dns(s)]
 
-    save_v4 = v4_clean != [LOCAL_DNS]
-    save_v6 = (v6_clean is not None) and (v6_clean != [LOCAL_DNS_V6])
+    save_v4 = LOCAL_DNS not in v4_clean
+    save_v6 = (v6_clean is not None) and (LOCAL_DNS_V6 not in v6_clean)
     if not save_v4 and not save_v6:
         return
     try:
@@ -1806,9 +1877,10 @@ class DoTUpstream:
         self._closed = True
         while True:
             try:
-                s = self._pool.get_nowait()
+                item = self._pool.get_nowait()
             except queue.Empty:
                 break
+            s = item[0] if isinstance(item, tuple) else item
             try:
                 s.close()
             except Exception:  # noqa: BLE001
@@ -1954,12 +2026,12 @@ class DoHUpstream:
                 except Exception:  # noqa: BLE001
                     pass
                 continue
-            if status != 200:
+            if status != 200 or len(body) < 12 or (body[2] & 0x80) == 0:
                 try:
                     conn.close()
                 except Exception:  # noqa: BLE001
                     pass
-                # Старое Keep-Alive соединение могло протухнуть (408/502/400) — пробуем свежее
+                # Старое Keep-Alive соединение могло протухнуть (408/502/400) или вернуть не-DNS — пробуем свежее
                 continue
             if keep:
                 self._push_conn(ip, conn)
@@ -1982,6 +2054,9 @@ class DoHUpstream:
             if status != 200:
                 conn.close()
                 raise IOError(f"DoH {self.host}: HTTP {status}")
+            if len(body) < 12 or (body[2] & 0x80) == 0:
+                conn.close()
+                raise IOError(f"DoH {self.host}: некорректный DNS-ответ")
             if keep:
                 self._push_conn(ip, conn)
             else:
@@ -1998,9 +2073,10 @@ class DoHUpstream:
         self._closed = True
         while True:
             try:
-                _, conn = self._pool.get_nowait()
+                item = self._pool.get_nowait()
             except queue.Empty:
                 break
+            conn = item[1] if isinstance(item, tuple) else item
             try:
                 conn.close()
             except Exception:  # noqa: BLE001
@@ -2034,6 +2110,11 @@ def parse_split_domains(raw) -> tuple[str, ...]:
                 continue
             if not all(ch.isalnum() or ch in "-._" for ch in host):
                 continue
+            if not host.isascii():
+                try:
+                    host = host.encode("idna").decode("ascii").lower()
+                except UnicodeError:
+                    continue
             if host not in seen:
                 seen.add(host)
                 out.append(host)
@@ -2081,6 +2162,8 @@ class PlainUDPUpstream:
                 if ln < 2:
                     raise IOError("некорректная длина TCP-ответа DNS")
                 resp = DoTUpstream._recv_exact(ts, ln)
+                if len(packet) >= 2 and resp[:2] != packet[:2]:
+                    raise IOError("несовпадение Transaction ID (TCP)")
         return resp
 
     def close(self):
@@ -2222,6 +2305,9 @@ def _strict_doh_probe(ip: str, host: str, port: int, path: str, verify: bool, us
         body = resp.read()
         if resp.status != 200:
             raise IOError(f"HTTP {resp.status}")
+        ok_dns, dns_err = _check_dns_response(body)
+        if not ok_dns:
+            raise IOError(dns_err)
         ips = parse_answers(body)
         ms = int((time.monotonic() - t0) * 1000)
         return f"✔ {ms} мс ({', '.join(ips) or 'OK'})"
@@ -2241,6 +2327,9 @@ def probe_transports(ips: list[str], doh_url: str = "", sni: str | None = None,
         up = DoTUpstream(ip, 853, verify=verify, hostname=sni, timeout=5.0, connect_timeout=4.0)
         try:
             resp = up.query(q)
+            ok_dns, dns_err = _check_dns_response(resp)
+            if not ok_dns:
+                raise IOError(dns_err)
             ms = int((time.monotonic() - t0) * 1000)
             return True, f"✔ {ms} мс ({', '.join(parse_answers(resp)) or 'OK'})"
         finally:
@@ -2315,6 +2404,9 @@ def resolve_auto_upstreams(ip_targets: list[tuple[str, int]], doh_url: str = "",
             t0 = time.monotonic()
             try:
                 resp = up.query(q)
+                ok_dns, dns_err = _check_dns_response(resp)
+                if not ok_dns:
+                    raise IOError(dns_err)
                 ms = int((time.monotonic() - t0) * 1000)
                 ans = ", ".join(parse_answers(resp)) or "OK"
                 report_rows.append((f"DoT :{port} ({ip})", True, f"✔ {ms} мс ({ans})"))
@@ -2370,6 +2462,9 @@ def resolve_auto_upstreams(ip_targets: list[tuple[str, int]], doh_url: str = "",
         up = DoTUpstream(p_ip, p_port, verify=bool(verify_dot), hostname=host, timeout=5.0, connect_timeout=4.0)
         try:
             resp = up.query(q)
+            ok_dns, dns_err = _check_dns_response(resp)
+            if not ok_dns:
+                raise IOError(dns_err)
             ms = int((time.monotonic() - t0) * 1000)
             ans = ", ".join(parse_answers(resp)) or "OK"
             return True, f"✔ {ms} мс ({ans})"
@@ -2568,7 +2663,7 @@ class DNSCache:
                 raw_ttl = min(ttls)
                 return max(DNSCache.MIN_TTL, min(raw_ttl, DNSCache.MAX_TTL))
             if ancount == 0:
-                return 30 if nscount > 0 or rcode == 3 else 30
+                return DNSCache.MIN_TTL
         except Exception:  # noqa: BLE001
             pass
         return DNSCache.MIN_TTL
@@ -3041,6 +3136,8 @@ class LocalDNSProxy:
                         return
                     hdr += chunk
                 ln = struct.unpack("!H", hdr)[0]
+                if ln < 12:
+                    return
                 data = DoTUpstream._recv_exact(conn, ln)
                 resp = self._forward(data)
                 conn.sendall(struct.pack("!H", len(resp)) + resp)
@@ -3090,13 +3187,35 @@ class LocalDNSProxy:
 # Тестовый DNS-запрос (собираем пакет вручную, без внешних библиотек)
 # ---------------------------------------------------------------------------
 
+def _check_dns_response(packet: bytes) -> tuple[bool, str]:
+    """Проверяет, что ответ является валидным DNS-пакетом без серверной ошибки (SERVFAIL/NOTIMP/REFUSED)."""
+    if not packet or len(packet) < 12:
+        return False, "слишком короткий DNS-ответ"
+    flags = struct.unpack("!H", packet[2:4])[0]
+    if (flags & 0x8000) == 0:
+        return False, "некорректный DNS-ответ (QR=0)"
+    rcode = flags & 0x000F
+    rcode_names = {2: "SERVFAIL", 4: "NOTIMP", 5: "REFUSED"}
+    if rcode in rcode_names:
+        return False, f"DNS ошибка {rcode_names[rcode]}"
+    return True, ""
+
+
 def build_dns_query(name: str, qtype: int = 1) -> bytes:
     tid = os.urandom(2)
     flags = b"\x01\x00"  # RD=1
     counts = struct.pack("!HHHH", 1, 0, 0, 0)
     clean = name.strip().rstrip(".")
+    if not clean.isascii():
+        clean = clean.encode("idna").decode("ascii")
     parts = [part for part in clean.split(".") if part]
-    qname = b"".join(bytes([len(part)]) + part.encode("ascii") for part in parts) + b"\x00"
+    encoded = []
+    for part in parts:
+        raw = part.encode("ascii")
+        if len(raw) > 63:
+            raise ValueError(f"метка DNS длиннее 63 байт: {part}")
+        encoded.append(bytes([len(raw)]) + raw)
+    qname = b"".join(encoded) + b"\x00"
     return tid + flags + counts + qname + struct.pack("!HH", qtype, 1)
 
 
@@ -3205,7 +3324,7 @@ def import_config_link(raw: str) -> dict:
     ips_fmt = format_ip_targets(targets)
 
     doh_url = _clean_doh_url(str(data.get("doh") or data.get("doh_url") or ""))
-    if proto in ("doh", "doh_url") and not doh_url.startswith("https://"):
+    if proto in ("doh", "doh_url") and not doh_url.lower().startswith("https://"):
         raise ValueError("для DoH нужна ссылка https://...")
 
     dir_raw = str(data.get("dir") or data.get("direct_dns") or "").strip()
@@ -4271,7 +4390,8 @@ class App(tk.Tk):
                 self.frm_sni.pack(fill="x", pady=(5, 0))
 
     def _apply_env_status(self, payload: dict):
-        self.var_autostart.set(bool(payload.get("autostart", False)))
+        if "autostart" in payload and payload["autostart"] is not None:
+            self.var_autostart.set(bool(payload["autostart"]))
         bdoh = payload.get("browser_doh") or {}
         self._browser_doh_info = bdoh
         summary = bdoh.get("summary") or "неизвестно"
@@ -4321,6 +4441,8 @@ class App(tk.Tk):
                 self.proxy = None
         if IS_WINDOWS and has_quic_firewall_rule() and is_admin():
             set_quic_firewall_block(False)
+        if IS_WINDOWS and consume_browser_doh_auto_marker() and is_admin():
+            set_browser_doh_policy(False)
         release_single_instance()
         self.destroy()
 
@@ -4446,7 +4568,7 @@ class App(tk.Tk):
             self.log(f"✔ DoH-ссылка подставлена из буфера: {clip}")
             return
 
-        if clip and not any(c.isalpha() for c in clip.replace("tls://", "").replace("dot://", "")):
+        if clip and not any(c.isalpha() for c in clip.lower().replace("tls://", "").replace("dot://", "")):
             try:
                 parsed_ips = parse_ip_targets(clip)
                 if parsed_ips:
@@ -4874,7 +4996,10 @@ class App(tk.Tk):
             ips = cfg.get("ips", "")
             if ips:
                 self.ent_ips.insert(0, ips)
-            self.var_proto.set(cfg.get("proto", "auto"))
+            proto_val = str(cfg.get("proto", "auto") or "auto").strip()
+            if proto_val not in ("auto", "dot", "doh", "doh_url"):
+                proto_val = "auto"
+            self.var_proto.set(proto_val)
             self.var_verify.set(bool(cfg.get("verify", False)))
             self.var_block_v6_quic.set(bool(cfg.get("block_v6_quic", True)))
             self.var_split_hello.set(bool(cfg.get("split_hello", False)))
@@ -5099,6 +5224,9 @@ class App(tk.Tk):
                 for idx, up in enumerate(upstreams, 1):
                     try:
                         resp = up.query(test)
+                        ok_dns, dns_err = _check_dns_response(resp)
+                        if not ok_dns:
+                            raise IOError(dns_err)
                         ips = parse_answers(resp)
                         self.q.put(("log", f"   ✔ Апстрим #{idx} отвечает: example.com → "
                                            f"{', '.join(ips) or 'ответ получен'}"))
@@ -5174,8 +5302,20 @@ class App(tk.Tk):
                 proxy.start()
             except OSError as e:
                 proxy.stop()
+                if self.active_adapter:
+                    ak_old = adapter_key(self.active_adapter)
+                    if get_dns_servers(ak_old) == [LOCAL_DNS] or get_dns_servers_v6(ak_old) == [LOCAL_DNS_V6]:
+                        restore_adapter_dns(ak_old)
+                        flush_dns_cache()
+                    self.active_adapter = None
+                    self.protected_adapters = []
+                if IS_WINDOWS and has_quic_firewall_rule():
+                    set_quic_firewall_block(False)
+                if IS_WINDOWS and consume_browser_doh_auto_marker():
+                    set_browser_doh_policy(False)
                 self.q.put(("log", f"   ✘ Не удалось занять 127.0.0.1:53 — {e}"))
                 self.q.put(("proxy", None))
+                self.q.put(("refresh_req", None))
                 return
             self.proxy = proxy
             self.active_adapter = a
@@ -5212,7 +5352,6 @@ class App(tk.Tk):
                         if bdoh.get("local_modes"):
                             self.q.put(("log", "   ℹ Если браузер уже открыт — перезапустите его!"))
                 self.q.put(("env_status", {
-                    "autostart": self.var_autostart.get(),
                     "browser_doh": check_browser_doh_status(),
                 }))
             flush_dns_cache()
@@ -5349,7 +5488,6 @@ class App(tk.Tk):
                 ok_bd, msg_bd = set_browser_doh_policy(False)
                 self.q.put(("log", f"   {'✔' if ok_bd else '⚠'} {msg_bd}"))
                 self.q.put(("env_status", {
-                    "autostart": self.var_autostart.get(),
                     "browser_doh": check_browser_doh_status(),
                 }))
             primary_key = adapter_key(a) if a else None
@@ -5425,6 +5563,9 @@ class App(tk.Tk):
                             s.sendto(build_dns_query(ai_host), (LOCAL_DNS, 53))
                             r_ai, _ = s.recvfrom(4096)
                             ms_ai = int((time.monotonic() - t0) * 1000)
+                            ok_ai, err_ai = _check_dns_response(r_ai)
+                            if not ok_ai:
+                                raise IOError(f"{ai_host}: {err_ai}")
                             self.q.put(("log", f"   127.0.0.1:53 → {ai_host} = "
                                                f"{', '.join(parse_answers(r_ai)) or 'ответ без A-записей'} ({ms_ai} мс) [SmartDNS ✔]"))
                             dir_host = ("example.org"
@@ -5434,6 +5575,9 @@ class App(tk.Tk):
                             s.sendto(build_dns_query(dir_host), (LOCAL_DNS, 53))
                             r_dir, _ = s.recvfrom(4096)
                             ms_dir = int((time.monotonic() - t1) * 1000)
+                            ok_dir, err_dir = _check_dns_response(r_dir)
+                            if not ok_dir:
+                                raise IOError(f"{dir_host}: {err_dir}")
                             self.q.put(("log", f"   127.0.0.1:53 → {dir_host} = "
                                                f"{', '.join(parse_answers(r_dir)) or 'ответ без A-записей'} ({ms_dir} мс) [Провайдер ✔]"))
                             self.q.put(("log", "✔ Раздельный DNS работает: список ИИ идёт через шифрованный "
@@ -5443,6 +5587,9 @@ class App(tk.Tk):
                             s.sendto(build_dns_query("example.com"), (LOCAL_DNS, 53))
                             resp, _ = s.recvfrom(4096)
                             ms = int((time.monotonic() - t0) * 1000)
+                            ok_dns, err_dns = _check_dns_response(resp)
+                            if not ok_dns:
+                                raise IOError(err_dns)
                             ips = parse_answers(resp)
                             self.q.put(("log", f"   127.0.0.1:53 → example.com = "
                                                f"{', '.join(ips) or 'ответ без A-записей'} ({ms} мс)"))
@@ -5503,6 +5650,9 @@ class App(tk.Tk):
                     try:
                         t0 = time.monotonic()
                         resp = up.query(q)
+                        ok_dns, dns_err = _check_dns_response(resp)
+                        if not ok_dns:
+                            raise IOError(dns_err)
                         ms = int((time.monotonic() - t0) * 1000)
                         ips = parse_answers(resp)
                         self.q.put(("log", f"   ✔ Апстрим #{idx} отвечает: example.com → "
@@ -5600,6 +5750,8 @@ class App(tk.Tk):
             self.proxy = None
         if IS_WINDOWS and has_quic_firewall_rule() and is_admin():
             set_quic_firewall_block(False)
+        if IS_WINDOWS and consume_browser_doh_auto_marker() and is_admin():
+            set_browser_doh_policy(False)
         release_single_instance()
         self.destroy()
 
@@ -5694,7 +5846,7 @@ def _cli_build_upstreams():
         url = _cli_input("DoH-шаблон (https://... или https://домен:8443/dns-query, пусто — отмена)")
         if not url:
             return None
-        if url.startswith("https://"):
+        if url.lower().startswith("https://"):
             break
         print("✘ Шаблон должен начинаться с https://")
     desc = f"DoH → {url}" + (f" (через {', '.join(ips)})" if ips else " (резолв из URL)") + split_tag
@@ -5793,6 +5945,9 @@ def cli_main():
             for idx, up in enumerate(upstreams, 1):
                 try:
                     resp = up.query(q)
+                    ok_dns, dns_err = _check_dns_response(resp)
+                    if not ok_dns:
+                        raise IOError(dns_err)
                     print(f"  ✔ Апстрим #{idx} отвечает: example.com → "
                           f"{', '.join(parse_answers(resp)) or 'ответ получен'}")
                     ok_up = True
@@ -5899,6 +6054,9 @@ def cli_main():
                             ai_host = proxy.split_domains[0]
                             s.sendto(build_dns_query(ai_host), (LOCAL_DNS, 53))
                             r_ai, _ = s.recvfrom(4096)
+                            ok_ai, err_ai = _check_dns_response(r_ai)
+                            if not ok_ai:
+                                raise IOError(f"{ai_host}: {err_ai}")
                             print(f"  ✔ 127.0.0.1:53 → {ai_host} = "
                                   f"{', '.join(parse_answers(r_ai)) or 'ответ без A-записей'} [SmartDNS]")
                             dir_host = ("example.org"
@@ -5906,11 +6064,17 @@ def cli_main():
                                         else "example.com")
                             s.sendto(build_dns_query(dir_host), (LOCAL_DNS, 53))
                             r_dir, _ = s.recvfrom(4096)
+                            ok_dir, err_dir = _check_dns_response(r_dir)
+                            if not ok_dir:
+                                raise IOError(f"{dir_host}: {err_dir}")
                             print(f"  ✔ 127.0.0.1:53 → {dir_host} = "
                                   f"{', '.join(parse_answers(r_dir)) or 'ответ без A-записей'} [Провайдер]")
                         else:
                             s.sendto(build_dns_query("example.com"), (LOCAL_DNS, 53))
                             resp, _ = s.recvfrom(4096)
+                            ok_dns, err_dns = _check_dns_response(resp)
+                            if not ok_dns:
+                                raise IOError(err_dns)
                             print(f"  ✔ 127.0.0.1:53 → example.com = "
                                   f"{', '.join(parse_answers(resp)) or 'ответ без A-записей'}")
                 except Exception as e:  # noqa: BLE001
@@ -5940,7 +6104,7 @@ def cli_main():
         def probe_ports():
             raw_ips = _cli_input("IP для теста :853 (или пусто для DoH по URL)", "")
             ips = [x.strip() for x in raw_ips.split(",") if _valid_ip(x.strip())]
-            doh_url = _cli_input("DoH URL (https://..., или пусто)", "")
+            doh_url = _clean_doh_url(_cli_input("DoH URL (https://..., или пусто)", ""))
             sni = _clean_sni_host(_cli_input("SNI домен (необязательно)", ""))
             rows = probe_transports(ips, doh_url=doh_url, sni=sni, verify=False)
             for label, _ok, detail in rows:
